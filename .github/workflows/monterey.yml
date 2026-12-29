@@ -1,4 +1,4 @@
-name: CrossDesk Monterey Intel V3 Audio + CoreGraphics
+name: CrossDesk Monterey Intel V4 Native + Audio
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -251,6 +251,185 @@ jobs:
               ('      [self scheduleHealthCheck:session];','      [self scheduleHealthCheck:session delay:self->_capturer->HealthDelayMs()];'),
               ('- (void)scheduleHealthCheck:(uint64_t)session;', '- (void)scheduleHealthCheck:(uint64_t)session;\n- (void)scheduleHealthCheck:(uint64_t)session delay:(int)ms;')
           ])
+          # V4: Monterey native capture profiles and a final V3 compatibility path.
+          video = src.read_text()
+          def change(old, new):
+              global video
+              assert video.count(old) == 1, old
+              video = video.replace(old, new)
+
+          change('  bool snapshot_active_ = false;', '''  bool snapshot_active_ = false;
+            enum class Profile { NV12, BGRA, Legacy };
+            Profile profile_ = Profile::NV12;
+            int desktop_w_ = 0, desktop_h_ = 0;
+            void ResetProfile() {
+              profile_ = Profile::NV12;
+              native_output_logged_ = snapshot_active_ = received_frame_ = false;
+              suspended_since_ = {};
+              capture_attempt_started_ = Clock::now();
+              idle_image_ = nil;
+            }''')
+          change('    capture_requested_ = true;', '    capture_requested_ = true;\n    ResetProfile();')
+          change('      // Samples queued by the old target', '      ResetProfile();\n      // Samples queued by the old target')
+          change('    current_monitor_index_ = target;', '    ResetProfile();\n    current_monitor_index_ = target;')
+          change('        snapshot_active_ = false;\n        received_frame_ = false;\n        capture_attempt_started_ = Clock::now();', '        ResetProfile();')
+          change('      current_monitor_index_ = logical_index;', '''      if (old_display != new_display) ResetProfile();
+                current_monitor_index_ = logical_index;''')
+          change('  config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;\n  config.colorSpaceName = kCGColorSpaceSRGB;', '')
+          change('  config.minimumFrameInterval = CMTimeMake(1, fps_);\n  if (!capture_requested_ || generation != configuration_generation_) return;', '''  if (!capture_requested_ || generation != configuration_generation_) return;
+            desktop_w_ = int(width);
+            desktop_h_ = int(height);
+            if (@available(macOS 13.0, *)) {
+              config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+              config.colorSpaceName = kCGColorSpaceSRGB;
+            } else if (profile_ != Profile::Legacy) {
+              // Preserve aspect ratio and even dimensions. Leave color management to SCK.
+              const double ratio = std::min({1.0, 1920.0 / width, 1080.0 / height});
+              config.width = std::max(2, int(width * ratio) & ~1);
+              config.height = std::max(2, int(height * ratio) & ~1);
+              if (profile_ == Profile::BGRA) config.pixelFormat = kCVPixelFormatType_32BGRA;
+              LOG_INFO("V4 SCK request {} {}x{} display={}", profile_ == Profile::BGRA ? "BGRA" : "NV12",
+                       int(config.width), int(config.height), display_id);
+            } else {
+              config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+              config.colorSpaceName = kCGColorSpaceSRGB;
+            }
+            config.minimumFrameInterval = CMTimeMake(1, fps_);''')
+          change('    old_stream = stream_;', '''    if (@available(macOS 13.0, *)) {} else if (cause == CaptureInterruption::failure &&
+                  stream_ && !received_frame_ && CGPreflightScreenCaptureAccess()) {
+                // A rejected format can fail before the health timer sees a running stream.
+                if (profile_ == Profile::NV12) profile_ = Profile::BGRA;
+                else if (profile_ == Profile::BGRA) profile_ = Profile::Legacy;
+              }
+              snapshot_active_ = native_output_logged_ = false;
+              old_stream = stream_;''')
+          change('    if (!snapshot_active_ && ((received_frame_ && !suspended) ||\n        now - (suspended ? suspended_since_ : capture_attempt_started_) < std::chrono::seconds(3)))', '''    if (profile_ == Profile::NV12) return false;
+              if (!snapshot_active_ && ((received_frame_ && !suspended) ||
+                  now - (suspended ? suspended_since_ : capture_attempt_started_) < std::chrono::seconds(2)))''')
+          change('    w = int(applied_configuration_.width);\n    h = int(applied_configuration_.height);', '    w = desktop_w_;\n    h = desktop_h_;')
+          change('  if (TrySnapshot(session)) return true;', '''  if (@available(macOS 13.0, *)) {} else {
+              SCStream* previous = nil;
+              {
+                std::lock_guard guard(lock_);
+                if (!capture_requested_ || session != capture_session_) return false;
+                const bool suspended = suspended_since_ != Clock::time_point{};
+                if (profile_ == Profile::NV12 && (!received_frame_ || suspended) &&
+                    Clock::now() - (suspended ? suspended_since_ : capture_attempt_started_) >= std::chrono::seconds(2)
+                    && SnapshotAllowed() && CGPreflightScreenCaptureAccess()) {
+                  // A fresh stream prevents a late NV12 frame from counting as BGRA success.
+                  previous = stream_;
+                  stream_ = nil;
+                  ++configuration_generation_;
+                  stream_running_ = false;
+                  applied_configuration_ = nil;
+                  ResetProfile();
+                  profile_ = Profile::BGRA;
+                }
+              }
+              if (previous) {
+                LOG_WARN("V4 SCK NV12 stalled; trying native BGRA");
+                [previous stopCaptureWithCompletionHandler:nil];
+                StartOrReconfigureCapturer();
+                return true;
+              }
+            }
+            if (TrySnapshot(session)) return true;''')
+          change('    return snapshot_active_ ? 1000 / std::clamp(int(fps_),1,20) : 1000;', '''    if (snapshot_active_) return 1000 / std::clamp(int(fps_),1,20);
+              return received_frame_ && suspended_since_ == Clock::time_point{} ? 1000 : 250;''')
+          change('    stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];', '''    capture_attempt_started_ = Clock::now();
+              stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];''')
+          change('void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,', '''// The encoder accepts NV12. Reuse IOSurfaces while the encoder owns previous frames.
+          struct MontereyConversionPool {
+            CVPixelBufferPoolRef pool = nullptr;
+            int width = 0, height = 0;
+            ~MontereyConversionPool() { if (pool) CVPixelBufferPoolRelease(pool); }
+            CVPixelBufferRef convert(CVPixelBufferRef input, int w, int h) {
+              if (w < 2 || h < 2 || ((w | h) & 1) || w > 8192 || h > 8192 ||
+                  CVPixelBufferGetBytesPerRow(input) < size_t(w)*4) return nullptr;
+              if (!pool || w != width || h != height) {
+                if (pool) CVPixelBufferPoolRelease(pool);
+                pool = nullptr;
+                NSDictionary* attrs = @{
+                  (__bridge NSString*)kCVPixelBufferWidthKey:@(w),
+                  (__bridge NSString*)kCVPixelBufferHeightKey:@(h),
+                  (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                  (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{} };
+                if (CVPixelBufferPoolCreate(nullptr,nullptr,(__bridge CFDictionaryRef)attrs,&pool) != kCVReturnSuccess)
+                  return nullptr;
+                width = w;
+                height = h;
+              }
+              CVPixelBufferRef out = nullptr;
+              if (CVPixelBufferPoolCreatePixelBuffer(nullptr,pool,&out) != kCVReturnSuccess) return nullptr;
+              bool ok = false;
+              if (CVPixelBufferLockBaseAddress(input,kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+                if (CVPixelBufferLockBaseAddress(out,0) == kCVReturnSuccess) {
+                  ok = libyuv::ARGBToNV12(static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(input)),
+                      int(CVPixelBufferGetBytesPerRow(input)),
+                      static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(out,0)),
+                      int(CVPixelBufferGetBytesPerRowOfPlane(out,0)),
+                      static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(out,1)),
+                      int(CVPixelBufferGetBytesPerRowOfPlane(out,1)), w,h) == 0;
+                  CVPixelBufferUnlockBaseAddress(out,0);
+                }
+                CVPixelBufferUnlockBaseAddress(input,kCVPixelBufferLock_ReadOnly);
+              }
+              if (!ok) { CVPixelBufferRelease(out); return nullptr; }
+              return out;
+            }
+          };
+          void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,''')
+          change('  const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixelBuffer);', '''  const bool bgra = CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA;
+            __attribute__((objc_precise_lifetime)) id converted = nil;
+            if (bgra) {
+              static thread_local MontereyConversionPool converter;
+              converted = (__bridge_transfer id)converter.convert(pixelBuffer, int(width), int(height));
+              if (!converted) return;
+              pixelBuffer = (__bridge CVPixelBufferRef)converted;
+            }
+            const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixelBuffer);''')
+          change('    snapshot_active_ = false;\n    received_frame_ = true;', '''    if (snapshot_active_) native_output_logged_ = false;
+              snapshot_active_ = false;
+              received_frame_ = true;''')
+          change('    LOG_INFO("macOS ScreenCaptureKit native CVPixelBuffer output enabled");', '''    LOG_INFO("V4 native first frame: ScreenCaptureKit {} {}x{}", bgra ? "BGRA" : "NV12", width, height);''')
+          src.write_text(video)
+
+          # Compile the actual converter independently and exercise it on the Intel runner.
+          code = video[video.index('struct MontereyConversionPool {'):video.index('void ScreenCapturerSckImpl::OnNewCVPixelBuffer(')]
+          Path('test_monterey.mm').write_text(r'''
+          #import <Foundation/Foundation.h>
+          #import <CoreVideo/CoreVideo.h>
+          #include <libyuv.h>
+          #include <cassert>
+          #include <initializer_list>
+          #include <cstdint>
+          ''' + code + r'''
+          int main() {
+            @autoreleasepool {
+              MontereyConversionPool converter;
+              for (int w : {1920,1920,1280}) {
+                int h = w*9/16;
+                CVPixelBufferRef input = nullptr;
+                assert(!CVPixelBufferCreate(nullptr,w,h,kCVPixelFormatType_32BGRA,nullptr,&input));
+                assert(!CVPixelBufferLockBaseAddress(input,0));
+                for (int y=0;y<h;y++) {
+                  auto* row = (uint32_t*)((uint8_t*)CVPixelBufferGetBaseAddress(input)+y*CVPixelBufferGetBytesPerRow(input));
+                  for (int x=0;x<w;x++) row[x] = x < w/2 ? 0xffff0000u : 0xff0000ffu;
+                }
+                CVPixelBufferUnlockBaseAddress(input,0);
+                auto out = converter.convert(input,w,h);
+                assert(out && CVPixelBufferGetWidth(out)==w && CVPixelBufferGetHeight(out)==h);
+                assert(CVPixelBufferGetPlaneCount(out)==2 && CVPixelBufferGetIOSurface(out));
+                assert(!CVPixelBufferLockBaseAddress(out,kCVPixelBufferLock_ReadOnly));
+                auto uv = (const uint8_t*)CVPixelBufferGetBaseAddressOfPlane(out,1);
+                assert(uv[0]<128 && uv[1]>200 && uv[w-2]>200 && uv[w-1]<128);
+                CVPixelBufferUnlockBaseAddress(out,kCVPixelBufferLock_ReadOnly);
+                CVPixelBufferRelease(out);
+                CVPixelBufferRelease(input);
+              }
+            }
+          }
+          ''')
           PY
           echo "VERSION=v1.7.14-1-$(date +%Y%m%d)" >> "$GITHUB_ENV"
           bash apps/desktop/scripts/macos/bundle_loopback.sh "$RUNNER_TEMP/loopback.pkg"
@@ -266,6 +445,13 @@ jobs:
         run: |
           xmake repo -u
           xmake f -a x86_64 -m release --target_minver=12.7 --CROSSDESK_VERSION="$VERSION" --USE_CUDA=false -vyD
+      - name: Check BGRA conversion, chroma order and resizing
+        run: |
+          header="$(find "$HOME/.xmake/packages" -path '*/include/libyuv.h' -print -quit)"
+          lib="$(find "$(dirname "$(dirname "$header")")/lib" -name 'lib*yuv*.a' -print -quit)"
+          test -f "$header" && test -f "$lib"
+          xcrun clang++ -std=c++17 -fobjc-arc -I"$(dirname "$header")" test_monterey.mm "$lib" -framework Foundation -framework CoreVideo -framework IOSurface -o "$RUNNER_TEMP/converter"
+          "$RUNNER_TEMP/converter"
       - name: Compile CrossDesk
         run: xmake b -vy crossdesk
       - name: Package and verify
@@ -286,10 +472,10 @@ jobs:
               python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) <= (12,7,6)' "$min"
             fi
           done
-          mv "$pkg" "CrossDesk-Monterey-V3-Intel-$VERSION.pkg"
+          mv "$pkg" "CrossDesk-Monterey-V4-Intel-$VERSION.pkg"
           shasum -a 256 *.pkg
       - uses: actions/upload-artifact@v4
         with:
-          name: CrossDesk-Monterey-V3-Intel
-          path: CrossDesk-Monterey-V3-Intel-*.pkg
+          name: CrossDesk-Monterey-V4-Intel
+          path: CrossDesk-Monterey-V4-Intel-*.pkg
           if-no-files-found: error
