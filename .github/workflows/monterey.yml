@@ -1,0 +1,62 @@
+name: CrossDesk Monterey Intel
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.7'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: kunkundi/crossdesk
+          ref: 3371fc5a85ae70dd0aa12c32e0a92813140acf1b
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: '3.1.1'
+      - name: Adapt installer and skip unsupported system audio on Monterey
+        run: |
+          sed -i '' 's/MACOS_MIN_VERSION="13.0"/MACOS_MIN_VERSION="12.7"/' apps/desktop/scripts/macos/pkg_x64.sh
+          sed -i '' 's/version-min=13.0/version-min=12.7/' apps/desktop/scripts/macos/bundle_microphone.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('apps/desktop/src/platform/macos/speaker_capturer/speaker_capturer_macosx.mm')
+          start = 'int SpeakerCapturerMacosx::Start() {'
+          s = p.read_text()
+          assert s.count(start) == 1
+          p.write_text(s.replace(start, start + '\n  if (@available(macOS 13.0, *)) {} else { return -1; }'))
+          PY
+          git diff
+          echo "VERSION=v$(python3 scripts/version.py show desktop --field version)-$(date +%Y%m%d)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v5
+        with:
+          path: ~/.xmake/packages
+          key: intel-12.7-3371fc5-v1
+      - name: Configure dependencies
+        run: |
+          xmake repo -u
+          xmake f -a x86_64 -m release --target_minver=12.7 --CROSSDESK_VERSION="$VERSION" --USE_CUDA=false -vyD
+      - name: Compile CrossDesk
+        run: xmake b -vy crossdesk
+      - name: Package and verify
+        run: |
+          bash apps/desktop/scripts/macos/pkg_x64.sh "$VERSION"
+          pkgutil --expand-full "crossdesk-macos-x64-$VERSION.pkg" "$RUNNER_TEMP/expanded"
+          app="$(find "$RUNNER_TEMP/expanded" -type d -name CrossDesk.app -print -quit)"
+          bash apps/desktop/scripts/macos/verify_app.sh "$app" x86_64
+          find "$RUNNER_TEMP/expanded" -type f -print0 | while IFS= read -r -d '' bin; do
+            if file -b "$bin" | grep -q Mach-O; then
+              min="$(otool -arch x86_64 -l "$bin" | awk '/LC_BUILD_VERSION/{b=1} b && $1=="minos"{print $2;exit} /LC_VERSION_MIN_MACOSX/{v=1} v && $1=="version"{print $2;exit}')"
+              echo "$bin -> $min"
+              python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) <= (12,7,6)' "$min"
+            fi
+          done
+          shasum -a 256 *.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrossDesk-Intel-12.7
+          path: crossdesk-macos-x64-*.pkg
+          if-no-files-found: error
