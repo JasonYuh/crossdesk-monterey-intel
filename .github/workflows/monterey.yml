@@ -1,4 +1,4 @@
-name: CrossDesk Monterey Intel
+name: CrossDesk Monterey Intel Audio
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -14,23 +14,130 @@ jobs:
           ref: 3371fc5a85ae70dd0aa12c32e0a92813140acf1b
           submodules: recursive
           persist-credentials: false
-      - uses: ./.github/actions/ensure-xmake
-        with:
-          minimum-version: '3.1.1'
-      - name: Adapt installer and skip unsupported system audio on Monterey
+      - name: Apply Monterey system audio support
         run: |
           sed -i '' 's/MACOS_MIN_VERSION="13.0"/MACOS_MIN_VERSION="12.7"/' apps/desktop/scripts/macos/pkg_x64.sh
           sed -i '' 's/version-min=13.0/version-min=12.7/' apps/desktop/scripts/macos/bundle_microphone.sh
           python3 - <<'PY'
           from pathlib import Path
-          p = Path('apps/desktop/src/platform/macos/speaker_capturer/speaker_capturer_macosx.mm')
-          start = 'int SpeakerCapturerMacosx::Start() {'
-          s = p.read_text()
-          assert s.count(start) == 1
-          p.write_text(s.replace(start, start + '\n  if (@available(macOS 13.0, *)) {} else { return -1; }'))
+          import plistlib
+          base = Path("apps/desktop")
+          mac = base/"src/platform/macos"
+          scripts = base/"scripts/macos"
+          resources = base/"resources/macos"
+
+          def edit(p, pairs):
+              s = p.read_text()
+              for a,b in pairs:
+                  assert a in s, a
+                  s = s.replace(a,b)
+              p.write_text(s)
+
+          # Derive an independent stereo HAL device from the upstream mono driver.
+          def clone(src,dst):
+              s = src.read_text().replace("CrossDeskMicrophone","CrossDeskLoopback")
+              s = s.replace("cn.crossdesk.microphone","cn.crossdesk.loopback")
+              s = s.replace("CrossDesk Microphone","CrossDesk System Audio")
+              s = s.replace("E29FB273-54D3-4910-A3C6-77A58CDC9DD6","6F0A1F0C-239A-49EE-B109-A23191BCAD61")
+              dst.write_text(s)
+
+          driver = scripts/"loopback.cpp"
+          clone(mac/"virtual_microphone/crossdesk_microphone.cpp",driver)
+          edit(driver,[
+              ("std::array<float, kRingSize>", "using Frame = std::array<float, 2>;\nstatic_assert(sizeof(Frame)==8);\nstd::array<Frame, kRingSize>"),
+              ("sizeof(float),\n          1,\n          sizeof(float),\n          1,", "sizeof(Frame),\n          1,\n          sizeof(Frame),\n          2,"),
+              ("scope == kAudioObjectPropertyScopeInput", "scope == kAudioObjectPropertyScopeOutput"),
+              ("kAudioStreamTerminalTypeMicrophone","kAudioStreamTerminalTypeLine"),
+              ("std::fill_n(samples, count, 0.f)", "std::fill_n(samples, 2*count, 0.f)"),
+              ("cycle->mInputTime.mSampleTime);","cycle->mInputTime.mSampleTime) - 1024;"),
+              ("samples[i - start] = ring[static_cast<size_t>(i) % kRingSize];","std::memcpy(samples + 2*(i-start), ring[static_cast<size_t>(i) % kRingSize].data(), sizeof(Frame));"),
+              ("ring[static_cast<size_t>(i) % kRingSize] = samples[i - start];","std::memcpy(ring[static_cast<size_t>(i) % kRingSize].data(), samples + 2*(i-start), sizeof(Frame));")
+          ])
+          plist = resources/"CrossDeskLoopback-Info.plist"
+          clone(resources/"CrossDeskMicrophone-Info.plist",plist)
+          assert plistlib.loads(plist.read_bytes())["CFBundleIdentifier"] == "cn.crossdesk.loopback.driver"
+          bundle = scripts/"bundle_loopback.sh"
+          clone(scripts/"bundle_microphone.sh",bundle)
+          edit(bundle,[("$desktop_dir/src/platform/macos/virtual_microphone/crossdesk_microphone.cpp","$script_dir/loopback.cpp"),("virtual microphone","stereo loopback")])
+          pkg = scripts/"pkg_x64.sh"
+          s = pkg.read_text()
+          for block in [next(l for l in s.splitlines() if l.startswith('cp ') and 'CrossDeskMicrophone.pkg' in l),
+                        '            <line choice="cn.crossdesk.microphone.driver"/>',
+                        s[s.index('    <choice id="cn.crossdesk.microphone.driver"'):s.index('    <pkg-ref id="$'+'{IDENTIFIER}" version=')]]:
+              extra = block.replace('cn.crossdesk.microphone','cn.crossdesk.loopback').replace('CrossDeskMicrophone','CrossDeskLoopback')
+              if block.startswith('cp '):
+                  extra = 'bash "$SCRIPT_DIR/bundle_loopback.sh" build_pkg_temp/CrossDeskLoopback.pkg'
+              s = s.replace(block,block+'\n'+extra)
+          pkg.write_text(s.replace('</body>', '<p>安装后重启 Mac。在“音频 MIDI 设置”中创建多输出设备，勾选扬声器和 CrossDesk System Audio，然后将多输出设备选作声音输出。远程音频开启时，此设备的混音会传送给控制端。</p></body>'))
+          edit(resources/"microphone_usage.plist",[("<key>NSMicrophoneUsageDescription</key>\n    <string>", "<key>NSMicrophoneUsageDescription</key>\n    <string>在 macOS 12 上，远程声音功能需要读取 CrossDesk System Audio 虚拟输入。")])
+
+          # AVFoundation opens only this UID. Never substitute a physical microphone.
+          start = '''    if (!impl_->callback || mute_local_output_) return -1;
+              if (IsRunning()) return 0;
+              Stop();
+              @autoreleasepool {
+                NSString* uid = @"cn.crossdesk.loopback.device";
+                AVCaptureDevice* device = [AVCaptureDevice deviceWithUniqueID:uid];
+                if (!device || ![device.uniqueID isEqualToString:uid] || ![device hasMediaType:AVMediaTypeAudio]) {
+                  LOG_WARN("CrossDesk System Audio unavailable; restart macOS after installing");
+                  return -1;
+                }
+                auto auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+                if (auth == AVAuthorizationStatusNotDetermined) {
+                  [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) { (void)granted; }];
+                  return -1;
+                }
+                if (auth != AVAuthorizationStatusAuthorized) return -1;
+                NSError* error = nil;
+                AVCaptureDeviceInput* input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+                AVCaptureSession* session = [[AVCaptureSession alloc] init];
+                if (!input || ![session canAddInput:input]) {
+                  LOG_ERROR("Loopback input unavailable: {}", NSErrorToString(error));
+                  return -1;
+                }
+                [session addInput:input];
+                AVCaptureAudioDataOutput* output = [[AVCaptureAudioDataOutput alloc] init];
+                output.audioSettings = @{ AVFormatIDKey: @(kAudioFormatLinearPCM),
+                    AVSampleRateKey: @48000, AVNumberOfChannelsKey: @2,
+                    AVLinearPCMBitDepthKey: @16, AVLinearPCMIsFloatKey: @NO,
+                    AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO };
+                if (![session canAddOutput:output]) return -1;
+                [session addOutput:output];
+                impl_->state = std::make_shared<AudioCallbackState>();
+                impl_->state->callback = impl_->callback;
+                impl_->delegate = [[SpeakerCaptureDelegate alloc] initWithState:impl_->state];
+                [output setSampleBufferDelegate:impl_->delegate queue:impl_->queue];
+                impl_->loopback = session;
+                impl_->state->running = true;
+                [session startRunning];
+                if (![session isRunning]) { Stop(); return -1; }
+                LOG_INFO("Capturing CrossDesk System Audio at 48 kHz stereo");
+                return 0;
+              }'''
+          edit(mac/"speaker_capturer/speaker_capturer_macosx.mm",[
+              ("<SCStreamDelegate, SCStreamOutput>", "<SCStreamDelegate, SCStreamOutput, AVCaptureAudioDataOutputSampleBufferDelegate>"),
+              ("  if (type != SCStreamOutputTypeAudio) return;",'''  if (@available(macOS 13.0, *)) {
+              if (type == SCStreamOutputTypeAudio) [self deliver:sampleBuffer];
+            }
+          }
+          - (void)captureOutput:(AVCaptureOutput*)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                 fromConnection:(AVCaptureConnection*)connection {
+            [self deliver:sampleBuffer];
+          }
+          - (void)deliver:(CMSampleBufferRef)sampleBuffer {'''),
+              ("- (instancetype)initWithState:(std::shared_ptr<AudioCallbackState>)state;", "- (instancetype)initWithState:(std::shared_ptr<AudioCallbackState>)state;\n- (void)deliver:(CMSampleBufferRef)sampleBuffer;"),
+              ("  MutedAudioTap muted_tap;", "  MutedAudioTap muted_tap;\n  AVCaptureSession* loopback = nil;"),
+              ("int SpeakerCapturerMacosx::Start() {", "int SpeakerCapturerMacosx::Start() {\n  if (@available(macOS 13.0, *)) {} else {\n"+start+"\n  }"),
+              ("    SCStream* stream = impl_->stream;\n    impl_->stream = nil;", "    [impl_->loopback stopRunning];\n    impl_->loopback = nil;\n    SCStream* stream = impl_->stream;\n    impl_->stream = nil;"),
+              ("  return mute_local_output_ ?", "  if (impl_->loopback) return [impl_->loopback isRunning] && impl_->state && impl_->state->running;\n  return mute_local_output_ ?")
+          ])
           PY
-          git diff
-          echo "VERSION=v$(python3 scripts/version.py show desktop --field version)-$(date +%Y%m%d)" >> "$GITHUB_ENV"
+          echo "VERSION=v1.7.14-1-$(date +%Y%m%d)" >> "$GITHUB_ENV"
+          bash apps/desktop/scripts/macos/bundle_loopback.sh "$RUNNER_TEMP/loopback.pkg"
+          git diff --stat
+      - uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: '3.1.1'
       - uses: actions/cache@v5
         with:
           path: ~/.xmake/packages
@@ -44,9 +151,14 @@ jobs:
       - name: Package and verify
         run: |
           bash apps/desktop/scripts/macos/pkg_x64.sh "$VERSION"
-          pkgutil --expand-full "crossdesk-macos-x64-$VERSION.pkg" "$RUNNER_TEMP/expanded"
+          pkg="crossdesk-macos-x64-$VERSION.pkg"
+          pkgutil --expand-full "$pkg" "$RUNNER_TEMP/expanded"
           app="$(find "$RUNNER_TEMP/expanded" -type d -name CrossDesk.app -print -quit)"
           bash apps/desktop/scripts/macos/verify_app.sh "$app" x86_64
+          driver="$(find "$RUNNER_TEMP/expanded" -name CrossDeskLoopback.driver -type d -print -quit)"
+          test -x "$driver/Contents/MacOS/CrossDeskLoopback"
+          codesign --verify --strict "$driver"
+          grep -q 'cn.crossdesk.loopback.driver' "$RUNNER_TEMP/expanded/Distribution"
           find "$RUNNER_TEMP/expanded" -type f -print0 | while IFS= read -r -d '' bin; do
             if file -b "$bin" | grep -q Mach-O; then
               min="$(otool -arch x86_64 -l "$bin" | awk '/LC_BUILD_VERSION/{b=1} b && $1=="minos"{print $2;exit} /LC_VERSION_MIN_MACOSX/{v=1} v && $1=="version"{print $2;exit}')"
@@ -54,9 +166,10 @@ jobs:
               python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) <= (12,7,6)' "$min"
             fi
           done
+          mv "$pkg" "CrossDesk-System-Audio-Intel-$VERSION.pkg"
           shasum -a 256 *.pkg
       - uses: actions/upload-artifact@v4
         with:
-          name: CrossDesk-Intel-12.7
-          path: crossdesk-macos-x64-*.pkg
+          name: CrossDesk-System-Audio-Intel
+          path: CrossDesk-System-Audio-Intel-*.pkg
           if-no-files-found: error
