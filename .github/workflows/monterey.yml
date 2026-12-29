@@ -1,4 +1,4 @@
-name: CrossDesk Monterey Intel Audio
+name: CrossDesk Monterey Intel V3 Audio + CoreGraphics
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -131,6 +131,126 @@ jobs:
               ("    SCStream* stream = impl_->stream;\n    impl_->stream = nil;", "    [impl_->loopback stopRunning];\n    impl_->loopback = nil;\n    SCStream* stream = impl_->stream;\n    impl_->stream = nil;"),
               ("  return mute_local_output_ ?", "  if (impl_->loopback) return [impl_->loopback isRunning] && impl_->state && impl_->state->running;\n  return mute_local_output_ ?")
           ])
+          # Monterey: use a CPU conversion only when the active SCK stream stalls.
+          edit(base/"xmake/targets.lua", [('        add_files("apps/desktop/src/platform/macos/screen_capturer/*.cpp",','        add_packages("libyuv")\n        add_files("apps/desktop/src/platform/macos/screen_capturer/*.cpp",')])
+          src = mac/"screen_capturer/screen_capturer_sck_impl.mm"
+          helper = r'''
+          // Only invoked on Monterey. Resolve the legacy symbol at runtime on newer SDKs.
+          static CVPixelBufferRef SnapshotNV12(CGDirectDisplayID display, int w, int h) {
+            using Snapshot = CGImageRef (*)(CGDirectDisplayID);
+            static auto snapshot = reinterpret_cast<Snapshot>(dlsym(RTLD_DEFAULT, "CGDisplayCreateImage"));
+            if (!snapshot || !display || !CGDisplayIsActive(display) || !CGPreflightScreenCaptureAccess()
+                || w < 2 || h < 2 || ((w|h)&1) || w > 8192 || h > 8192) return nullptr;
+            CGImageRef image = snapshot(display);
+            if (!image) return nullptr;
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(nullptr, w, h, 8, w*4, rgb,
+                uint32_t(kCGBitmapByteOrder32Little) | uint32_t(kCGImageAlphaNoneSkipFirst));
+            CGColorSpaceRelease(rgb);
+            if (!ctx) { CGImageRelease(image); return nullptr; }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+            CGImageRelease(image);
+            CVPixelBufferRef out = nullptr;
+            NSDictionary* attrs = @{(__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+            bool ok = false;
+            if (CVPixelBufferCreate(nullptr,w,h,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                (__bridge CFDictionaryRef)attrs,&out) == kCVReturnSuccess &&
+                CVPixelBufferLockBaseAddress(out,0) == kCVReturnSuccess) {
+              ok = libyuv::ARGBToNV12(static_cast<const uint8_t*>(CGBitmapContextGetData(ctx)), w*4,
+                  static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(out,0)),
+                  int(CVPixelBufferGetBytesPerRowOfPlane(out,0)),
+                  static_cast<uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(out,1)),
+                  int(CVPixelBufferGetBytesPerRowOfPlane(out,1)), w,h) == 0;
+              CVPixelBufferUnlockBaseAddress(out,0);
+            }
+            CGContextRelease(ctx);
+            if (!ok && out) { CVPixelBufferRelease(out); out = nullptr; }
+            return out;
+          }
+          bool ScreenCapturerSckImpl::SnapshotAllowed() {
+            const auto filter = GetMacPrivacyCaptureState();
+            return capture_requested_ && stream_ && stream_running_ && _on_data && applied_configuration_
+                && !configuration_in_flight_ && !recovery_pending_ && !awaiting_recovery_filter_
+                && !capturing_privacy_display_ && current_display_ && !FrameStream().empty()
+                && filter.revision == applied_filter_revision_ && filter.excluded_windows.empty()
+                && !filter.IsolatedTarget() && !filter.cursor_window && !(privacy_ && privacy_->Engaged());
+          }
+          bool ScreenCapturerSckImpl::TrySnapshot(uint64_t session) {
+            if (@available(macOS 13.0, *)) return false;
+            uint64_t generation;
+            CGDirectDisplayID display;
+            int w, h;
+            {
+              std::lock_guard guard(lock_);
+              if (session != capture_session_ || !SnapshotAllowed()) { snapshot_active_ = false; return false; }
+              const auto now = Clock::now();
+              const bool suspended = suspended_since_ != Clock::time_point{};
+              if (!snapshot_active_ && ((received_frame_ && !suspended) ||
+                  now - (suspended ? suspended_since_ : capture_attempt_started_) < std::chrono::seconds(3)))
+                return false;
+              generation = configuration_generation_;
+              display = current_display_;
+              w = int(applied_configuration_.width);
+              h = int(applied_configuration_.height);
+            }
+            CVPixelBufferRef frame = SnapshotNV12(display,w,h);
+            cb_desktop_data callback;
+            std::string id_string;
+            bool first = false;
+            {
+              std::lock_guard guard(lock_);
+              if (frame && session == capture_session_ && generation == configuration_generation_ &&
+                  display == current_display_ && SnapshotAllowed() &&
+                  (snapshot_active_ || !received_frame_ || suspended_since_ != Clock::time_point{})) {
+                first = !snapshot_active_;
+                snapshot_active_ = true;
+                idle_image_ = nil;
+                callback = _on_data;
+                id_string = FrameStream();
+                last_delivery_ = Clock::now();
+              } else {
+                if (!frame && !snapshot_active_) LOG_WARN("CoreGraphics snapshot unavailable for display {}",display);
+                snapshot_active_ = false;
+              }
+            }
+            if (callback) {
+              if (first) {
+                LOG_INFO("Monterey CoreGraphics fallback started: display={} {}x{}",display,w,h);
+                callback(nullptr, kBackendReset, 0, 0, "", nullptr);
+              }
+              DeliverPixelBuffer(callback,id_string,frame);
+            }
+            if (frame) CVPixelBufferRelease(frame);
+            return bool(callback);
+          }
+          '''
+          edit(src,[
+              ('#include <chrono>', '#include <chrono>\n#include <dlfcn.h>\n#include <libyuv.h>'),
+              ('  bool received_frame_ = false;', '  bool received_frame_ = false;\n  bool snapshot_active_ = false;\n  bool SnapshotAllowed();\n  bool TrySnapshot(uint64_t session);'),
+              ('  bool CheckCaptureHealth(uint64_t session);', '''  bool CheckCaptureHealth(uint64_t session);
+            int HealthDelayMs() {
+              std::lock_guard guard(lock_);
+              return snapshot_active_ ? 1000 / std::clamp(int(fps_),1,20) : 1000;
+            }'''),
+              ('bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {', helper + '''
+          bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
+            if (TrySnapshot(session)) return true;'''),
+              ('    received_frame_ = true;', '    snapshot_active_ = false;\n    received_frame_ = true;'),
+              ('  capture_requested_ = false;\n  awaiting_recovery_filter_', '  capture_requested_ = false;\n  snapshot_active_ = false;\n  awaiting_recovery_filter_'),
+              ('      if (reconfigure) idle_image_ = nil;', '''      if (reconfigure) {
+                  idle_image_ = nil;
+                  snapshot_active_ = false;
+                  received_frame_ = false;
+                  capture_attempt_started_ = Clock::now();
+                }'''),
+              ('  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),\n                 _completion_queue, ^{', '''  [self scheduleHealthCheck:session delay:1000];
+          }
+          - (void)scheduleHealthCheck:(uint64_t)session delay:(int)ms {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC),
+                           _completion_queue, ^{'''),
+              ('      [self scheduleHealthCheck:session];','      [self scheduleHealthCheck:session delay:self->_capturer->HealthDelayMs()];'),
+              ('- (void)scheduleHealthCheck:(uint64_t)session;', '- (void)scheduleHealthCheck:(uint64_t)session;\n- (void)scheduleHealthCheck:(uint64_t)session delay:(int)ms;')
+          ])
           PY
           echo "VERSION=v1.7.14-1-$(date +%Y%m%d)" >> "$GITHUB_ENV"
           bash apps/desktop/scripts/macos/bundle_loopback.sh "$RUNNER_TEMP/loopback.pkg"
@@ -166,10 +286,10 @@ jobs:
               python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) <= (12,7,6)' "$min"
             fi
           done
-          mv "$pkg" "CrossDesk-System-Audio-Intel-$VERSION.pkg"
+          mv "$pkg" "CrossDesk-Monterey-V3-Intel-$VERSION.pkg"
           shasum -a 256 *.pkg
       - uses: actions/upload-artifact@v4
         with:
-          name: CrossDesk-System-Audio-Intel
-          path: CrossDesk-System-Audio-Intel-*.pkg
+          name: CrossDesk-Monterey-V3-Intel
+          path: CrossDesk-Monterey-V3-Intel-*.pkg
           if-no-files-found: error
